@@ -4,95 +4,66 @@ const fs = require('fs');
 const readline = require('readline');
 
 const SESSION_PATH = path.join(__dirname, '..', 'data', 'session.json');
-const LOGIN_URL = 'https://prm.profi.ru/backoffice/n.php';
 
-async function waitForUserInput(prompt) {
+async function waitForEnter() {
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
   return new Promise((resolve) => {
-    rl.question(prompt, (answer) => {
+    rl.question('Нажми Enter после того как вошёл в личный кабинет: ', () => {
       rl.close();
-      resolve(answer.trim());
+      resolve();
     });
   });
 }
 
 async function login(page, context) {
   const phone = process.env.PROFI_PHONE;
-  if (!phone) throw new Error('PROFI_PHONE must be set in .env');
+  if (!phone) throw new Error('PROFI_PHONE не указан в .env');
 
   console.log('Открываю страницу входа...');
-  await page.goto(LOGIN_URL, { waitUntil: 'networkidle' });
+  await page.goto('https://prm.profi.ru/backoffice/n.php', { waitUntil: 'load', timeout: 30000 });
 
-  // Fill phone number
+  // Wait for phone input to appear
   const phoneInput = await page.waitForSelector(
-    'input[type="tel"], input[name="phone"], input[placeholder*="телефон"], input[placeholder*="номер"]',
-    { timeout: 10000 }
-  );
-  await phoneInput.fill(phone);
+    'input[type="tel"], input[name="phone"], input[placeholder*="телефон"], input[placeholder*="номер"], input[placeholder*="Телефон"]',
+    { timeout: 15000 }
+  ).catch(() => null);
 
-  // Click send SMS / next button
-  await page.click('button[type="submit"], button:has-text("Войти"), button:has-text("Далее"), button:has-text("Получить код")');
-
-  // Check if there's a password field (no SMS needed)
-  const hasPassword = await page.waitForSelector('input[type="password"]', { timeout: 5000 }).catch(() => null);
-
-  if (hasPassword) {
-    const password = process.env.PROFI_PASSWORD || '';
-    if (!password) throw new Error('PROFI_PASSWORD must be set in .env');
-    await hasPassword.fill(password);
-    await page.click('button[type="submit"]');
-  } else {
-    // SMS code required — browser is visible, user types it
-    console.log('\n>>> Введи SMS-код в браузере, который открылся на экране.');
-    console.log('>>> Когда войдёшь в личный кабинет — вернись сюда и нажми Enter.\n');
-    await waitForUserInput('Нажми Enter после того как вошёл в аккаунт: ');
+  if (phoneInput) {
+    await phoneInput.fill(phone);
+    await page.click('button[type="submit"], button:has-text("Войти"), button:has-text("Далее"), button:has-text("Получить код"), button:has-text("Продолжить")');
   }
 
-  // Wait until we're inside the dashboard (not on login page)
-  await page.waitForURL((url) => !url.href.includes('login') && !url.href.includes('n.php'), {
-    timeout: 30000,
-  }).catch(() => {});
+  console.log('\n=================================================');
+  console.log('>>> Браузер открыт. Введи SMS-код на экране.');
+  console.log('>>> Дождись загрузки личного кабинета.');
+  console.log('>>> Потом вернись СЮДА и нажми Enter.');
+  console.log('=================================================\n');
 
-  console.log('Вход выполнен. Сохраняю сессию...');
-  await saveSession(context);
-  console.log('Сессия сохранена — при следующем запуске SMS не понадобится.');
-}
+  await waitForEnter();
 
-async function saveSession(context) {
+  console.log('Сохраняю сессию...');
   const state = await context.storageState();
   fs.mkdirSync(path.dirname(SESSION_PATH), { recursive: true });
   fs.writeFileSync(SESSION_PATH, JSON.stringify(state, null, 2));
-}
-
-async function isSessionValid(page) {
-  try {
-    await page.goto(process.env.LEADS_URL || LOGIN_URL, { waitUntil: 'networkidle', timeout: 20000 });
-    const url = page.url();
-    return !url.includes('n.php') && !url.includes('login');
-  } catch {
-    return false;
-  }
+  console.log('Сессия сохранена! При следующем запуске SMS не нужен.\n');
 }
 
 async function scrapeLeads() {
   const leadsUrl = process.env.LEADS_URL || 'https://prm.profi.ru/backoffice/';
-
   const hasSession = fs.existsSync(SESSION_PATH);
 
-  // First run or session expired — show browser so user can enter SMS
+  // Show browser on first run (no session), hide on subsequent runs
   const headless = hasSession ? process.env.HEADLESS !== 'false' : false;
 
-  if (!hasSession) {
-    console.log('Первый запуск — браузер откроется на экране для входа по SMS.');
-  }
+  const contextOptions = hasSession ? { storageState: SESSION_PATH } : {};
 
-  const contextOptions = {};
-  if (hasSession) {
-    contextOptions.storageState = SESSION_PATH;
+  if (!hasSession) {
+    console.log('Первый запуск — браузер откроется на экране для входа.\n');
+  } else {
     console.log('Использую сохранённую сессию.');
   }
 
-  const browser = await chromium.launch({ headless, args: ['--start-maximized'] });
+  const browser = await chromium.launch({ headless });
   const context = await browser.newContext({
     ...contextOptions,
     userAgent:
@@ -102,30 +73,31 @@ async function scrapeLeads() {
   const page = await context.newPage();
 
   try {
-    const valid = await isSessionValid(page);
-
-    if (!valid) {
-      // Session expired or first run
-      if (hasSession) {
-        console.log('Сессия устарела. Выполняю вход заново...');
-        fs.unlinkSync(SESSION_PATH);
-      }
+    if (!hasSession) {
+      // First run — go straight to login
       await login(page, context);
-      await page.goto(leadsUrl, { waitUntil: 'networkidle' });
+      await page.goto(leadsUrl, { waitUntil: 'load', timeout: 30000 });
+    } else {
+      // Check if saved session still works
+      await page.goto(leadsUrl, { waitUntil: 'load', timeout: 30000 });
+      const url = page.url();
+      if (url.includes('n.php') || url.includes('login')) {
+        console.log('Сессия устарела, вхожу заново...');
+        fs.unlinkSync(SESSION_PATH);
+        await login(page, context);
+        await page.goto(leadsUrl, { waitUntil: 'load', timeout: 30000 });
+      }
     }
 
     await autoScroll(page);
-
-    const leads = await extractLeads(page, leadsUrl);
-    const allLeads = [...leads];
+    const allLeads = await extractLeads(page, leadsUrl);
 
     let nextPage = await getNextPageUrl(page);
     while (nextPage && allLeads.length < 200) {
       console.log(`Следующая страница: ${nextPage}`);
-      await page.goto(nextPage, { waitUntil: 'networkidle' });
+      await page.goto(nextPage, { waitUntil: 'load', timeout: 30000 });
       await autoScroll(page);
-      const more = await extractLeads(page, nextPage);
-      allLeads.push(...more);
+      allLeads.push(...(await extractLeads(page, nextPage)));
       nextPage = await getNextPageUrl(page);
     }
 
@@ -133,8 +105,8 @@ async function scrapeLeads() {
     return allLeads;
   } catch (err) {
     const screenshotPath = path.join(__dirname, '..', 'data', 'error.png');
-    await page.screenshot({ path: screenshotPath, fullPage: true });
-    console.error(`Ошибка. Скриншот страницы сохранён: ${screenshotPath}`);
+    try { await page.screenshot({ path: screenshotPath, fullPage: true }); } catch {}
+    console.error('Ошибка. Скриншот:', screenshotPath);
     throw err;
   } finally {
     await browser.close();
@@ -143,92 +115,59 @@ async function scrapeLeads() {
 
 async function extractLeads(page, baseUrl) {
   return page.evaluate((base) => {
-    const results = [];
-
     const selectors = [
-      '[class*="order-card"]',
-      '[class*="OrderCard"]',
-      '[class*="lead-card"]',
-      '[class*="LeadCard"]',
-      '[data-qa*="order"]',
-      '[class*="request-card"]',
-      '[class*="task-card"]',
-      '[class*="Request"]',
-      'article',
-      'tr[data-id]',
-      '.order',
+      '[class*="order-card"]', '[class*="OrderCard"]',
+      '[class*="lead-card"]',  '[class*="request-card"]',
+      '[class*="task-card"]',  '[class*="Request"]',
+      'article', 'tr[data-id]', '.order',
     ];
-
     let cards = [];
     for (const sel of selectors) {
       const found = document.querySelectorAll(sel);
-      if (found.length > 0) {
-        cards = Array.from(found);
-        break;
-      }
+      if (found.length > 0) { cards = Array.from(found); break; }
     }
-
-    for (const card of cards) {
+    return cards.map((card) => {
       const linkEl = card.querySelector('a[href]');
       const href = linkEl ? linkEl.getAttribute('href') : null;
-      const url = href
-        ? href.startsWith('http')
-          ? href
-          : `https://prm.profi.ru${href}`
-        : base;
-
-      const idMatch = url.match(/\/(\d+)\/?/) || card.dataset.id;
-      const id = idMatch ? (Array.isArray(idMatch) ? idMatch[1] : idMatch) : btoa(url).slice(0, 20);
-
-      const titleEl = card.querySelector('h2, h3, [class*="title"], [class*="Title"], [class*="name"], [class*="subject"]');
-      const title = titleEl ? titleEl.innerText.trim() : '';
-
-      const descEl = card.querySelector('[class*="description"], [class*="text"], [class*="body"], p');
-      const description = descEl ? descEl.innerText.trim() : '';
-
-      const priceEl = card.querySelector('[class*="price"], [class*="budget"], [class*="cost"]');
-      const price = priceEl ? priceEl.innerText.trim() : '';
-
-      const locationEl = card.querySelector('[class*="location"], [class*="city"], [class*="address"]');
-      const location = locationEl ? locationEl.innerText.trim() : '';
-
-      const categoryEl = card.querySelector('[class*="category"], [class*="tag"], [class*="service"]');
-      const category = categoryEl ? categoryEl.innerText.trim() : '';
-
-      const dateEl = card.querySelector('time, [class*="date"], [class*="time"]');
-      const published_at = dateEl ? dateEl.getAttribute('datetime') || dateEl.innerText.trim() : '';
-
-      if (title) {
-        results.push({ id, title, description, category, price, location, url, published_at });
-      }
-    }
-
-    return results;
+      const url = href ? (href.startsWith('http') ? href : `https://prm.profi.ru${href}`) : base;
+      const idMatch = url.match(/\/(\d+)\/?/);
+      const id = idMatch ? idMatch[1] : btoa(url).slice(0, 20);
+      const get = (s) => { const el = card.querySelector(s); return el ? el.innerText.trim() : ''; };
+      const title = get('h2, h3, [class*="title"], [class*="name"], [class*="subject"]');
+      if (!title) return null;
+      return {
+        id, title, url,
+        description: get('[class*="description"], [class*="text"], [class*="body"], p'),
+        price:    get('[class*="price"], [class*="budget"], [class*="cost"]'),
+        location: get('[class*="location"], [class*="city"], [class*="address"]'),
+        category: get('[class*="category"], [class*="tag"], [class*="service"]'),
+        published_at: (() => {
+          const d = card.querySelector('time, [class*="date"]');
+          return d ? d.getAttribute('datetime') || d.innerText.trim() : '';
+        })(),
+      };
+    }).filter(Boolean);
   }, baseUrl);
 }
 
 async function getNextPageUrl(page) {
   return page.evaluate(() => {
-    const next = document.querySelector(
-      'a[rel="next"], [class*="pagination"] a[aria-label*="след"], [class*="next"]:not([disabled])'
-    );
+    const next = document.querySelector('a[rel="next"], [class*="next"]:not([disabled])');
     if (!next) return null;
     const href = next.getAttribute('href');
-    if (!href) return null;
-    return href.startsWith('http') ? href : `https://prm.profi.ru${href}`;
+    return href ? (href.startsWith('http') ? href : `https://prm.profi.ru${href}`) : null;
   });
 }
 
 async function autoScroll(page) {
   await page.evaluate(async () => {
     await new Promise((resolve) => {
-      let totalHeight = 0;
-      const distance = 400;
-      const timer = setInterval(() => {
-        window.scrollBy(0, distance);
-        totalHeight += distance;
-        if (totalHeight >= document.body.scrollHeight - window.innerHeight) {
-          clearInterval(timer);
+      let h = 0;
+      const t = setInterval(() => {
+        window.scrollBy(0, 400);
+        h += 400;
+        if (h >= document.body.scrollHeight - window.innerHeight) {
+          clearInterval(t);
           resolve();
         }
       }, 200);
