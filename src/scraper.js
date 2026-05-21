@@ -1,28 +1,61 @@
 const { chromium } = require('playwright');
 const path = require('path');
 const fs = require('fs');
+const readline = require('readline');
 
 const SESSION_PATH = path.join(__dirname, '..', 'data', 'session.json');
+const LOGIN_URL = 'https://prm.profi.ru/backoffice/n.php';
 
-async function login(page) {
-  const email = process.env.PROFI_EMAIL;
-  const password = process.env.PROFI_PASSWORD;
+async function waitForUserInput(prompt) {
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  return new Promise((resolve) => {
+    rl.question(prompt, (answer) => {
+      rl.close();
+      resolve(answer.trim());
+    });
+  });
+}
 
-  if (!email || !password) {
-    throw new Error('PROFI_EMAIL and PROFI_PASSWORD must be set in .env');
+async function login(page, context) {
+  const phone = process.env.PROFI_PHONE;
+  if (!phone) throw new Error('PROFI_PHONE must be set in .env');
+
+  console.log('Открываю страницу входа...');
+  await page.goto(LOGIN_URL, { waitUntil: 'networkidle' });
+
+  // Fill phone number
+  const phoneInput = await page.waitForSelector(
+    'input[type="tel"], input[name="phone"], input[placeholder*="телефон"], input[placeholder*="номер"]',
+    { timeout: 10000 }
+  );
+  await phoneInput.fill(phone);
+
+  // Click send SMS / next button
+  await page.click('button[type="submit"], button:has-text("Войти"), button:has-text("Далее"), button:has-text("Получить код")');
+
+  // Check if there's a password field (no SMS needed)
+  const hasPassword = await page.waitForSelector('input[type="password"]', { timeout: 5000 }).catch(() => null);
+
+  if (hasPassword) {
+    const password = process.env.PROFI_PASSWORD || '';
+    if (!password) throw new Error('PROFI_PASSWORD must be set in .env');
+    await hasPassword.fill(password);
+    await page.click('button[type="submit"]');
+  } else {
+    // SMS code required — browser is visible, user types it
+    console.log('\n>>> Введи SMS-код в браузере, который открылся на экране.');
+    console.log('>>> Когда войдёшь в личный кабинет — вернись сюда и нажми Enter.\n');
+    await waitForUserInput('Нажми Enter после того как вошёл в аккаунт: ');
   }
 
-  console.log('Logging in to profi.ru...');
-  await page.goto('https://profi.ru/login/', { waitUntil: 'networkidle' });
+  // Wait until we're inside the dashboard (not on login page)
+  await page.waitForURL((url) => !url.href.includes('login') && !url.href.includes('n.php'), {
+    timeout: 30000,
+  }).catch(() => {});
 
-  // Fill email field
-  await page.fill('input[type="email"], input[name="email"], input[placeholder*="почт"], input[placeholder*="email"]', email);
-  await page.fill('input[type="password"]', password);
-  await page.click('button[type="submit"]');
-
-  // Wait for redirect to dashboard
-  await page.waitForURL(/profi\.ru\/(pro|profile|dashboard)/, { timeout: 15000 });
-  console.log('Login successful.');
+  console.log('Вход выполнен. Сохраняю сессию...');
+  await saveSession(context);
+  console.log('Сессия сохранена — при следующем запуске SMS не понадобится.');
 }
 
 async function saveSession(context) {
@@ -31,20 +64,35 @@ async function saveSession(context) {
   fs.writeFileSync(SESSION_PATH, JSON.stringify(state, null, 2));
 }
 
+async function isSessionValid(page) {
+  try {
+    await page.goto(process.env.LEADS_URL || LOGIN_URL, { waitUntil: 'networkidle', timeout: 20000 });
+    const url = page.url();
+    return !url.includes('n.php') && !url.includes('login');
+  } catch {
+    return false;
+  }
+}
+
 async function scrapeLeads() {
-  const headless = process.env.HEADLESS !== 'false';
-  const leadsUrl = process.env.LEADS_URL || 'https://profi.ru/pro/leads/';
+  const leadsUrl = process.env.LEADS_URL || 'https://prm.profi.ru/backoffice/';
 
-  const launchOptions = { headless };
-  const contextOptions = {};
+  const hasSession = fs.existsSync(SESSION_PATH);
 
-  // Reuse saved session if available
-  if (fs.existsSync(SESSION_PATH)) {
-    contextOptions.storageState = SESSION_PATH;
-    console.log('Using saved session.');
+  // First run or session expired — show browser so user can enter SMS
+  const headless = hasSession ? process.env.HEADLESS !== 'false' : false;
+
+  if (!hasSession) {
+    console.log('Первый запуск — браузер откроется на экране для входа по SMS.');
   }
 
-  const browser = await chromium.launch(launchOptions);
+  const contextOptions = {};
+  if (hasSession) {
+    contextOptions.storageState = SESSION_PATH;
+    console.log('Использую сохранённую сессию.');
+  }
+
+  const browser = await chromium.launch({ headless, args: ['--start-maximized'] });
   const context = await browser.newContext({
     ...contextOptions,
     userAgent:
@@ -54,26 +102,26 @@ async function scrapeLeads() {
   const page = await context.newPage();
 
   try {
-    // Check if session is valid
-    await page.goto(leadsUrl, { waitUntil: 'networkidle' });
-    const isLoginPage = page.url().includes('/login');
+    const valid = await isSessionValid(page);
 
-    if (isLoginPage) {
-      await login(page);
+    if (!valid) {
+      // Session expired or first run
+      if (hasSession) {
+        console.log('Сессия устарела. Выполняю вход заново...');
+        fs.unlinkSync(SESSION_PATH);
+      }
+      await login(page, context);
       await page.goto(leadsUrl, { waitUntil: 'networkidle' });
-      await saveSession(context);
     }
 
-    // Scroll to load lazy content
     await autoScroll(page);
 
     const leads = await extractLeads(page, leadsUrl);
-
-    // Try to go through pagination
     const allLeads = [...leads];
+
     let nextPage = await getNextPageUrl(page);
     while (nextPage && allLeads.length < 200) {
-      console.log(`Going to next page: ${nextPage}`);
+      console.log(`Следующая страница: ${nextPage}`);
       await page.goto(nextPage, { waitUntil: 'networkidle' });
       await autoScroll(page);
       const more = await extractLeads(page, nextPage);
@@ -81,13 +129,12 @@ async function scrapeLeads() {
       nextPage = await getNextPageUrl(page);
     }
 
-    console.log(`Total leads found: ${allLeads.length}`);
+    console.log(`Всего заявок найдено: ${allLeads.length}`);
     return allLeads;
   } catch (err) {
-    // Save screenshot for debugging
     const screenshotPath = path.join(__dirname, '..', 'data', 'error.png');
     await page.screenshot({ path: screenshotPath, fullPage: true });
-    console.error(`Error. Screenshot saved: ${screenshotPath}`);
+    console.error(`Ошибка. Скриншот страницы сохранён: ${screenshotPath}`);
     throw err;
   } finally {
     await browser.close();
@@ -98,8 +145,6 @@ async function extractLeads(page, baseUrl) {
   return page.evaluate((base) => {
     const results = [];
 
-    // profi.ru uses various selectors depending on the page version
-    // We try multiple common patterns
     const selectors = [
       '[class*="order-card"]',
       '[class*="OrderCard"]',
@@ -107,8 +152,11 @@ async function extractLeads(page, baseUrl) {
       '[class*="LeadCard"]',
       '[data-qa*="order"]',
       '[class*="request-card"]',
-      'article[class*="card"]',
       '[class*="task-card"]',
+      '[class*="Request"]',
+      'article',
+      'tr[data-id]',
+      '.order',
     ];
 
     let cards = [];
@@ -121,43 +169,36 @@ async function extractLeads(page, baseUrl) {
     }
 
     for (const card of cards) {
-      // Extract ID from link or data attribute
       const linkEl = card.querySelector('a[href]');
       const href = linkEl ? linkEl.getAttribute('href') : null;
-      const url = href ? (href.startsWith('http') ? href : `https://profi.ru${href}`) : base;
+      const url = href
+        ? href.startsWith('http')
+          ? href
+          : `https://prm.profi.ru${href}`
+        : base;
 
-      // Generate stable ID from URL or text
-      const idMatch = url.match(/\/(\d+)\/?/);
-      const id = idMatch ? idMatch[1] : btoa(url).slice(0, 20);
+      const idMatch = url.match(/\/(\d+)\/?/) || card.dataset.id;
+      const id = idMatch ? (Array.isArray(idMatch) ? idMatch[1] : idMatch) : btoa(url).slice(0, 20);
 
-      const titleEl =
-        card.querySelector('h2, h3, [class*="title"], [class*="Title"], [class*="name"]');
-      const title = titleEl ? titleEl.innerText.trim() : 'Без названия';
+      const titleEl = card.querySelector('h2, h3, [class*="title"], [class*="Title"], [class*="name"], [class*="subject"]');
+      const title = titleEl ? titleEl.innerText.trim() : '';
 
-      const descEl = card.querySelector(
-        '[class*="description"], [class*="Description"], [class*="text"], p'
-      );
+      const descEl = card.querySelector('[class*="description"], [class*="text"], [class*="body"], p');
       const description = descEl ? descEl.innerText.trim() : '';
 
-      const priceEl = card.querySelector('[class*="price"], [class*="Price"], [class*="budget"]');
+      const priceEl = card.querySelector('[class*="price"], [class*="budget"], [class*="cost"]');
       const price = priceEl ? priceEl.innerText.trim() : '';
 
-      const locationEl = card.querySelector(
-        '[class*="location"], [class*="Location"], [class*="city"], [class*="address"]'
-      );
+      const locationEl = card.querySelector('[class*="location"], [class*="city"], [class*="address"]');
       const location = locationEl ? locationEl.innerText.trim() : '';
 
-      const categoryEl = card.querySelector(
-        '[class*="category"], [class*="Category"], [class*="tag"]'
-      );
+      const categoryEl = card.querySelector('[class*="category"], [class*="tag"], [class*="service"]');
       const category = categoryEl ? categoryEl.innerText.trim() : '';
 
-      const dateEl = card.querySelector('time, [class*="date"], [class*="Date"], [class*="time"]');
-      const published_at = dateEl
-        ? dateEl.getAttribute('datetime') || dateEl.innerText.trim()
-        : '';
+      const dateEl = card.querySelector('time, [class*="date"], [class*="time"]');
+      const published_at = dateEl ? dateEl.getAttribute('datetime') || dateEl.innerText.trim() : '';
 
-      if (title && title !== 'Без названия') {
+      if (title) {
         results.push({ id, title, description, category, price, location, url, published_at });
       }
     }
@@ -174,7 +215,7 @@ async function getNextPageUrl(page) {
     if (!next) return null;
     const href = next.getAttribute('href');
     if (!href) return null;
-    return href.startsWith('http') ? href : `https://profi.ru${href}`;
+    return href.startsWith('http') ? href : `https://prm.profi.ru${href}`;
   });
 }
 
